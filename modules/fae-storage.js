@@ -1,3 +1,4 @@
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 
@@ -6,7 +7,7 @@ const path = require('path');
 const BASE = process.env.FAE_STORAGE_BASE || './Fae-library';
 
 function safePath(p) {
-  const normalized = path.normalize(p || '.').replace(/^(\.\.(\/|\\|$))+/, '');
+  const normalized = path.normalize(p || '.').replace(/^(\\.\\.(\\/|\\\\|$))+/, '');
   const full = path.resolve(path.join(BASE, normalized));
   const baseResolved = path.resolve(BASE);
   if (!full.toLowerCase().startsWith(baseResolved.toLowerCase())) {
@@ -32,12 +33,12 @@ function directoryTree(dir) {
 
 function searchFiles(root, pattern) {
   const results = [];
-  const regex = new RegExp('^' + pattern.replace(/\*/g, '.*').replace(/\?/g, '.') + '$');
+  const regex = new RegExp('^' + pattern.replace(/\\*/g, '.*').replace(/\\?/g, '.') + '$');
   function walk(dir) {
     const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const e of entries) {
       const full = path.join(dir, e.name);
-      const rel = path.relative(root, full).replace(/\\/g, '/');
+      const rel = path.relative(root, full).replace(/\\\\/g, '/');
       if (e.isDirectory()) {
         walk(full);
       } else if (regex.test(rel) || regex.test(e.name)) {
@@ -191,8 +192,7 @@ const tools = [
       properties: {
         path: { type: 'string' },
         pattern: { type: 'string' }
-      },
-      required: ['path', 'pattern']
+      }
     }
   },
   {
