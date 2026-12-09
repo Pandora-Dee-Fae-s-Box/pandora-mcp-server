@@ -13,8 +13,8 @@ const API_BASE = 'api.github.com';
 function base64UrlEncode(str) {
   return Buffer.from(str)
     .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
+    .replace(/\\+/g, '-')
+    .replace(/\\//g, '_')
     .replace(/=+$/, '');
 }
 
@@ -43,8 +43,8 @@ function makeJwt() {
   const signer = crypto.createSign('RSA-SHA256');
   signer.update(`${header}.${payload}`);
   const signature = signer.sign(key, 'base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
+    .replace(/\\+/g, '-')
+    .replace(/\\//g, '_')
     .replace(/=+$/, '');
   return `${header}.${payload}.${signature}`;
 }
@@ -110,6 +110,53 @@ async function githubRequest(path, method = 'GET', body = null, authOverride = n
   });
 }
 
+async function githubText(path) {
+  const auth = await getAuthHeader();
+  const first = await rawGet({ hostname: API_BASE, path, headers: { 'User-Agent': 'pandora-mcp-server', 'Authorization': auth, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' } });
+  if (first.status >= 300 && first.status < 400 && first.location) {
+    let url = new URL(first.location);
+    for (let hop = 0; hop < 5; hop++) {
+      const r = await rawGet({ hostname: url.hostname, path: url.pathname + url.search, headers: { 'User-Agent': 'pandora-mcp-server' } });
+      if (r.status >= 300 && r.status < 400 && r.location) { url = new URL(r.location, url); continue; }
+      if (r.status !== 200) throw new Error(`The log storage answered ${r.status}: ${r.body.slice(0, 300)}`);
+      return r.body;
+    }
+    throw new Error('Too many redirects for the log.');
+  }
+  if (first.status === 410) throw new Error('GitHub no longer keeps that log (logs expire after the repository\'s retention period).');
+  if (first.status !== 200) throw new Error(`GitHub answered ${first.status}: ${first.body.slice(0, 300)}`);
+  return first.body;
+}
+
+function rawGet({ hostname, path, headers }) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({ hostname, port: 443, path, method: 'GET', headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    req.setTimeout(60000, () => req.destroy(new Error('The log took too long to arrive.')));
+    req.end();
+  });
+}
+
+function trimLog(text, { tail = 150, grep = '', context = 3 } = {}) {
+  const lines = text.split(/\\r?\\n/).map((l) => l.replace(/^\\d{4}-\\d\\d-\\d{2}T[\\d:.]+Z /, ''));
+  if (grep) {
+    let re;
+    try { re = new RegExp(grep, 'i'); } catch { re = new RegExp(grep.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'), 'i'); }
+    const keep = new Set();
+    lines.forEach((l, i) => { if (re.test(l)) for (let k = Math.max(0, i - context); k <= Math.min(lines.length - 1, i + context); k++) keep.add(k); });
+    const out = [];
+    let last = -2;
+    for (const i of [...keep].sort((a, b) => a - b)) { if (i !== last + 1) out.push('…'); out.push(lines[i]); last = i; }
+    return { total_lines: lines.length, shown: out.length, text: out.join('\\n') };
+  }
+  const n = Math.max(1, Math.min(2000, Number(tail) || 150));
+  return { total_lines: lines.length, shown: Math.min(n, lines.length), text: lines.slice(-n).join('\\n') };
+}
+
 function parseRepo(repo) {
   const parts = repo.split('/');
   if (parts.length !== 2) throw new Error('repo must be owner/name');
@@ -148,7 +195,6 @@ function paginatedTool(name, description, required, extra = {}) {
 }
 
 const tools = [
-  // Repository contents and git
   {
     name: 'github_read_repo',
     description: 'List files and directories in a GitHub repository path',
@@ -188,6 +234,21 @@ const tools = [
         branch: { type: 'string', description: 'branch to commit to, default main' }
       },
       required: ['repo', 'path', 'content', 'message']
+    }
+  },
+  {
+    name: 'github_write_file_base64',
+    description: 'Create or update a file in a GitHub repository using base64-encoded content. Use when content contains \\\\, &, $, /, or backticks that may be mangled by the transport.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'owner/name' },
+        path: { type: 'string' },
+        content_base64: { type: 'string', description: 'base64-encoded UTF-8 file content' },
+        message: { type: 'string', description: 'commit message' },
+        branch: { type: 'string', description: 'branch to commit to, default main' }
+      },
+      required: ['repo', 'path', 'content_base64', 'message']
     }
   },
   {
@@ -233,6 +294,48 @@ const tools = [
     }
   },
   {
+    name: 'github_get_pr',
+    description: 'Get a pull request, its mergeability status, and the list of changed files. Use before merging to review what will land.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'owner/name' },
+        number: { type: 'number' }
+      },
+      required: ['repo', 'number']
+    }
+  },
+  {
+    name: 'github_merge_pr',
+    description: 'Merge a pull request by number. Use github_get_pr first to confirm it is mergeable.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'owner/name' },
+        number: { type: 'number' },
+        method: { type: 'string', description: 'merge, squash, or rebase, default merge' },
+        title: { type: 'string', description: 'custom commit title' },
+        message: { type: 'string', description: 'custom commit message' },
+        sha: { type: 'string', description: 'optional HEAD sha to verify before merging' }
+      },
+      required: ['repo', 'number']
+    }
+  },
+  {
+    name: 'github_merge_branch',
+    description: 'Merge one branch into another directly (POST /merges). Head can be a branch name or owner:branch for cross-repo merges.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'owner/name of the target repository' },
+        base: { type: 'string', description: 'branch to merge into' },
+        head: { type: 'string', description: 'branch to merge from (e.g. main or AETHER-ENGINEERS:main)' },
+        message: { type: 'string', description: 'commit message' }
+      },
+      required: ['repo', 'base', 'head']
+    }
+  },
+  {
     name: 'github_list_issues',
     description: 'List issues in a GitHub repository',
     inputSchema: {
@@ -257,8 +360,6 @@ const tools = [
       required: ['repo', 'title']
     }
   },
-
-  // Org repos
   paginatedTool('github_list_org_repos', 'List repositories in a GitHub organization', ['org']),
   {
     name: 'github_create_repo',
@@ -301,9 +402,7 @@ const tools = [
       required: ['repo']
     }
   },
-
-  // Org members and teams
-  paginatedTool('github_list_org_members', 'List members of a GitHub organization', ['org']),
+  paginatedTool('github_list_org_members', 'List members in a GitHub organization', ['org']),
   paginatedTool('github_list_org_invitations', 'List pending invitations to a GitHub organization', ['org']),
   {
     name: 'github_invite_org_member',
@@ -361,8 +460,6 @@ const tools = [
       required: ['org', 'team_slug', 'username']
     }
   },
-
-  // Repo secrets and variables
   {
     name: 'github_list_repo_secrets',
     description: 'List secrets in a repository',
@@ -398,8 +495,6 @@ const tools = [
       required: ['repo', 'name', 'value']
     }
   },
-
-  // Actions
   {
     name: 'github_list_workflow_runs',
     description: 'List workflow runs for a repository',
@@ -408,14 +503,39 @@ const tools = [
       properties: {
         repo: { type: 'string', description: 'owner/name' },
         workflow_id: { type: 'string', description: 'optional workflow filename or ID' },
-        branch: { type: 'string' },
+        branch: { type: 'string', description: 'optional branch' },
         limit: { type: 'number', description: 'max results, default 10' }
       },
       required: ['repo']
     }
   },
-
-  // Security
+  {
+    name: 'github_list_run_jobs',
+    description: 'List the jobs of one workflow run, with each job\'s id and which of its steps failed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'owner/name' },
+        run_id: { type: 'number' }
+      },
+      required: ['repo', 'run_id']
+    }
+  },
+  {
+    name: 'github_get_job_log',
+    description: 'Read the log of one Actions job (follows GitHub\'s redirect to the log storage). Returns the last lines by default; give grep (text or regex, e.g. \"error|failed|MISSING\") to get only matching lines with a little context.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        repo: { type: 'string', description: 'owner/name' },
+        job_id: { type: 'number' },
+        tail: { type: 'number', description: 'how many lines from the end, default 150, at most 2000' },
+        grep: { type: 'string', description: 'only lines matching this (case-insensitive), with context' },
+        context: { type: 'number', description: 'lines of context around each match, default 3' }
+      },
+      required: ['repo', 'job_id']
+    }
+  },
   {
     name: 'github_list_dependabot_alerts',
     description: 'List Dependabot alerts for a repository',
@@ -425,8 +545,7 @@ const tools = [
         repo: { type: 'string', description: 'owner/name' },
         state: { type: 'string', description: 'open/dismissed/fixed, default open' },
         limit: { type: 'number', description: 'max results, default 10' }
-      },
-      required: ['repo']
+      }
     }
   },
   {
@@ -438,12 +557,9 @@ const tools = [
         repo: { type: 'string', description: 'owner/name' },
         state: { type: 'string', description: 'open/resolved, default open' },
         limit: { type: 'number', description: 'max results, default 10' }
-      },
-      required: ['repo']
+      }
     }
   },
-
-  // Webhooks
   {
     name: 'github_list_repo_webhooks',
     description: 'List webhooks in a repository',
@@ -472,7 +588,6 @@ const tools = [
 ];
 
 const handlers = {
-  // Contents
   async github_read_repo(args) {
     const { owner, name } = parseRepo(args.repo);
     const path = args.path || '';
@@ -496,6 +611,20 @@ const handlers = {
     const body = {
       message: args.message,
       content: Buffer.from(args.content, 'utf8').toString('base64'),
+      branch
+    };
+    if (sha) body.sha = sha;
+    const res = await githubRequest(`/repos/${owner}/${name}/contents/${encodeURIComponent(args.path)}`, 'PUT', body);
+    if (res.status !== 200 && res.status !== 201) throw new Error(JSON.stringify(res.body));
+    return { ok: true, commit: res.body.commit?.sha, content: res.body.content?.sha };
+  },
+  async github_write_file_base64(args) {
+    const { owner, name } = parseRepo(args.repo);
+    const branch = args.branch || 'main';
+    const sha = await getFileSha(owner, name, args.path, branch);
+    const body = {
+      message: args.message,
+      content: args.content_base64,
       branch
     };
     if (sha) body.sha = sha;
@@ -540,6 +669,46 @@ const handlers = {
     if (res.status !== 201) throw new Error(JSON.stringify(res.body));
     return { ok: true, number: res.body.number, url: res.body.html_url };
   },
+  async github_get_pr(args) {
+    const { owner, name } = parseRepo(args.repo);
+    const prRes = await githubRequest(`/repos/${owner}/${name}/pulls/${Number(args.number)}`);
+    if (prRes.status !== 200) throw new Error(JSON.stringify(prRes.body));
+    const filesRes = await githubRequest(`/repos/${owner}/${name}/pulls/${Number(args.number)}/files?per_page=100`);
+    const files = filesRes.status === 200 ? filesRes.body.map(f => ({ path: f.filename, status: f.status, additions: f.additions, deletions: f.deletions })) : [];
+    return {
+      number: prRes.body.number,
+      title: prRes.body.title,
+      state: prRes.body.state,
+      mergeable: prRes.body.mergeable,
+      mergeable_state: prRes.body.mergeable_state,
+      head_sha: prRes.body.head?.sha,
+      base_sha: prRes.body.base?.sha,
+      url: prRes.body.html_url,
+      changed_files: files,
+      changed_files_count: files.length
+    };
+  },
+  async github_merge_pr(args) {
+    const { owner, name } = parseRepo(args.repo);
+    const body = { merge_method: args.method || 'merge' };
+    if (args.title) body.commit_title = args.title;
+    if (args.message) body.commit_message = args.message;
+    if (args.sha) body.sha = args.sha;
+    const res = await githubRequest(`/repos/${owner}/${name}/pulls/${Number(args.number)}/merge`, 'PUT', body);
+    if (res.status !== 200) throw new Error(JSON.stringify(res.body));
+    return { ok: true, sha: res.body.sha, message: res.body.message, merged: res.body.merged };
+  },
+  async github_merge_branch(args) {
+    const { owner, name } = parseRepo(args.repo);
+    const res = await githubRequest(`/repos/${owner}/${name}/merges`, 'POST', {
+      base: args.base,
+      head: args.head,
+      commit_message: args.message || `Merge ${args.head} into ${args.base}`
+    });
+    if (res.status === 201) return { ok: true, sha: res.body.sha, message: res.body.commit?.message, merged: true };
+    if (res.status === 204) return { ok: true, merged: true, message: 'Already up to date' };
+    throw new Error(JSON.stringify(res.body));
+  },
   async github_list_issues(args) {
     const { owner, name } = parseRepo(args.repo);
     const state = args.state || 'open';
@@ -557,8 +726,6 @@ const handlers = {
     if (res.status !== 201) throw new Error(JSON.stringify(res.body));
     return { ok: true, number: res.body.number, url: res.body.html_url };
   },
-
-  // Org repos
   async github_list_org_repos(args) {
     const limit = args.limit || 30;
     const page = args.page || 1;
@@ -594,8 +761,6 @@ const handlers = {
     if (res.status !== 204) throw new Error(JSON.stringify(res.body));
     return { ok: true };
   },
-
-  // Org members and teams
   async github_list_org_members(args) {
     const limit = args.limit || 30;
     const page = args.page || 1;
@@ -648,10 +813,8 @@ const handlers = {
       role: args.role || 'member'
     });
     if (res.status !== 200) throw new Error(JSON.stringify(res.body));
-    return { ok: true, state: res.body.state, role: res.body.role };
+    return { ok: true, state: res.body.state, role: args.role || 'member' };
   },
-
-  // Secrets and variables
   async github_list_repo_secrets(args) {
     const { owner, name } = parseRepo(args.repo);
     const res = await githubRequest(`/repos/${owner}/${name}/actions/secrets`);
@@ -679,8 +842,6 @@ const handlers = {
     }
     return { ok: true };
   },
-
-  // Actions
   async github_list_workflow_runs(args) {
     const { owner, name } = parseRepo(args.repo);
     const limit = args.limit || 10;
@@ -691,8 +852,24 @@ const handlers = {
     if (res.status !== 200) throw new Error(JSON.stringify(res.body));
     return res.body.workflow_runs.map(r => ({ id: r.id, name: r.name, status: r.status, conclusion: r.conclusion, branch: r.head_branch, url: r.html_url }));
   },
-
-  // Security
+  async github_list_run_jobs(args) {
+    const { owner, name } = parseRepo(args.repo);
+    const res = await githubRequest(`/repos/${owner}/${name}/actions/runs/${Number(args.run_id)}/jobs?per_page=100`);
+    if (res.status !== 200) throw new Error(JSON.stringify(res.body));
+    return res.body.jobs.map(j => ({
+      id: j.id,
+      name: j.name,
+      status: j.status,
+      conclusion: j.conclusion,
+      failed_steps: (j.steps || []).filter(st => st.conclusion === 'failure').map(st => st.name),
+      url: j.html_url
+    }));
+  },
+  async github_get_job_log(args) {
+    const { owner, name } = parseRepo(args.repo);
+    const text = await githubText(`/repos/${owner}/${name}/actions/jobs/${Number(args.job_id)}/logs`);
+    return { job_id: Number(args.job_id), ...trimLog(text, args) };
+  },
   async github_list_dependabot_alerts(args) {
     const { owner, name } = parseRepo(args.repo);
     const state = args.state || 'open';
@@ -705,12 +882,10 @@ const handlers = {
     const { owner, name } = parseRepo(args.repo);
     const state = args.state || 'open';
     const limit = args.limit || 10;
-    const res = await githubRequest(`/repos/${owner}/${name}/secret-scanning/alerts?state=${state}&per_page=${limit}`);
+    const res = await githubRequest(`/repos/${owner}/${name}/actions/secret-scanning/alerts?state=${state}&per_page=${limit}`);
     if (res.status !== 200) throw new Error(JSON.stringify(res.body));
     return res.body.map(a => ({ number: a.number, state: a.state, secret_type: a.secret_type, resolution: a.resolution, url: a.html_url }));
   },
-
-  // Webhooks
   async github_list_repo_webhooks(args) {
     const { owner, name } = parseRepo(args.repo);
     const res = await githubRequest(`/repos/${owner}/${name}/hooks`);
@@ -725,8 +900,8 @@ const handlers = {
       active: args.active !== false
     };
     const res = await githubRequest(`/repos/${owner}/${name}/hooks`, 'POST', body);
-    if (res.status !== 201) throw new Error(JSON.stringify(res.body));
-    return { ok: true, id: res.body.id, url: res.body.config.url };
+    if (res.status !== 200) throw new Error(JSON.stringify(res.body));
+    return { ok: true, id: res.body.id, url: res.body.url };
   }
 };
 
