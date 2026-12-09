@@ -2,6 +2,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 
+// the Fae-library, whichever way FAE_STORAGE_BASE is spelled
 const FAE_BASE = process.env.FAE_STORAGE_BASE || './Fae-library';
 
 function loadKey(name) {
@@ -17,13 +18,16 @@ function loadKey(name) {
     try {
       if (fs.existsSync(p)) {
         const content = fs.readFileSync(p, 'utf8');
-        // Try to extract a key from a label like "Tavily:" or "TAVILY_API_KEY="
-        const sameLine = content.match(new RegExp(`${name.replace(/[-_]/g, '[-_]')}[:=]\\s*([A-Za-z0-9_\\-]+)`, 'i'));
+        const sameLine = content.match(new RegExp(`${name.replace(/[-_]/g, '[-_]')}[:=]\\\\s*([A-Za-z0-9_\\\\-]+)`, 'i'));
         if (sameLine) return sameLine[1];
-        const genericLine = content.match(/[:=]\s*([A-Za-z0-9_\-]{20,})/);
-        if (genericLine) return genericLine[1];
+        const service = name.split(/[-_]/)[0];
+        const named = content.split(/\\r?\\n/).find((l) => new RegExp(service, 'i').test(l) && /[:=]\\s*[A-Za-z0-9_\\-]{20,}/.test(l));
+        if (named) return named.match(/[:=]\\s*([A-Za-z0-9_\\-]{20,})/)[1];
+        const lines = content.split(/\\r?\\n/);
+        const at = lines.findIndex((l) => new RegExp(`^\\\\W*${service}\\\\b[^:=]*[:=]\\\\s*$`, 'i').test(l.trim()));
+        if (at >= 0) { const next = lines.slice(at + 1).find((l) => l.trim()); const v = next && next.trim().replace(/^[`'\"]+|[`'\"]+$/g, ''); if (v && /^[A-Za-z0-9_\\-]{20,}$/.test(v)) return v; }
         const trimmed = content.trim();
-        if (/^[A-Za-z0-9_\-]+$/.test(trimmed)) return trimmed;
+        if (/^[A-Za-z0-9_\\-]+$/.test(trimmed)) return trimmed;
       }
     } catch (e) {}
   }
