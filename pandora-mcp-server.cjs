@@ -73,3 +73,15 @@ process.stdin.on('data', async (chunk) => {
     }
   }
 });
+
+// Health-check: respond to SIGUSR1 with a short status report.
+process.on('SIGUSR1', () => {
+  const report = {
+    ok: true,
+    server: serverInfo,
+    tool_count: tools.length,
+    modules: loadedModules.map((m, i) => fs.readdirSync(modulesDir)[i]).filter(n => n.endsWith('.js')).map(n => n.replace(/\.js$/, '')),
+    timestamp: new Date().toISOString()
+  };
+  console.error(JSON.stringify(report));
+});
