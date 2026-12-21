@@ -48,6 +48,16 @@ function handleRequest(req) {
   throw new Error(`Unknown method: ${req.method}`);
 }
 
+function healthReport() {
+  return {
+    ok: true,
+    server: serverInfo,
+    tool_count: tools.length,
+    modules: fs.readdirSync(modulesDir).filter(n => n.endsWith('.js')).map(n => n.replace(/\.js$/, '')),
+    timestamp: new Date().toISOString()
+  };
+}
+
 let buffer = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', async (chunk) => {
@@ -76,12 +86,8 @@ process.stdin.on('data', async (chunk) => {
 
 // Health-check: respond to SIGUSR1 with a short status report.
 process.on('SIGUSR1', () => {
-  const report = {
-    ok: true,
-    server: serverInfo,
-    tool_count: tools.length,
-    modules: loadedModules.map((m, i) => fs.readdirSync(modulesDir)[i]).filter(n => n.endsWith('.js')).map(n => n.replace(/\.js$/, '')),
-    timestamp: new Date().toISOString()
-  };
-  console.error(JSON.stringify(report));
+  console.error(JSON.stringify(healthReport()));
 });
+
+// Expose the report for callers that require the server module.
+module.exports = { serverInfo, tools, handlers, healthReport };
